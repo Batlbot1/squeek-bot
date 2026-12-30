@@ -31,6 +31,7 @@ whoever has it is the bot.
 - Answer in private chats: a person writes first, the bot replies. A bot
   cannot start a chat with someone.
 - Be a member or an admin of groups and channels, and post there.
+- Keep notes on a chat's board, once an admin lets it in there.
 - Post up to 30 messages a minute.
 
 It cannot make calls, and it cannot read what was said before it was added —
@@ -67,6 +68,13 @@ bot.unschedule(id)
 bot.mute(chatId, userId, minutes, reason?)   // as an admin or moderator
 bot.ban(chatId, userId, reason?)
 bot.unrestrict(chatId, userId)
+bot.notes(chatId)                 // the board's notes, without their texts
+bot.readNote(noteId)              // one note, its text in markdown
+bot.createNote(chatId, { title, text, access? })
+bot.editNote(noteId, { title?, text? })      // or a function of the note as it is now
+bot.deleteNote(noteId)
+bot.setNoteAccess(noteId, access, editorIds?)   // 'staff' | 'chosen' | 'all'
+bot.on('board', ({ chatId, noteId, deleted }) => …)
 bot.reloadChats()                 // forget cached members; the next send asks again
 
 msg.text        // decrypted
@@ -245,6 +253,28 @@ await bot.unschedule(id);      // take it back
 
 Channels only, including their discussions (the tabs of a channel). The queue
 is looked at every minute.
+
+## The board
+
+A chat's board holds notes everyone there can read. A bot is off it until
+someone lets it in: in the app, open the board, then its menu → Bots on the
+board. In groups and channels that is up to the admins, in a private chat with
+the bot — to the person. Without access every call below answers 403, except
+for notes where the bot was chosen as an editor.
+
+```js
+const note = await bot.createNote(chatId, {
+  title: 'Shopping',
+  text: '- [ ] cheese\n- [ ] bread',
+  access: 'all',              // everyone may edit; by default only the bot and the admins
+});
+
+await bot.editNote(note.id, (now) => ({ text: now.text + '\n- [ ] milk' }));
+```
+
+One editor at a time: `editNote` fails while a person has the note open for
+editing, so try again a little later. The text is markdown, up to 20 000
+characters. Saving counts towards the 30 messages a minute.
 
 ## Keeping order
 
