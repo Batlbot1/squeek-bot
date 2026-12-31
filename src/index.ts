@@ -3,6 +3,18 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { SqueekApi } from './api';
 import {
+  noteKeyOf,
+  openNote,
+  sealNote,
+  type BoardChange,
+  type Note,
+  type NoteAccess,
+  type NoteSummary,
+  type NoteText,
+  type SealedNote,
+  type WireNote,
+} from './board';
+import {
   decryptFile,
   decryptMessage,
   encryptFile,
@@ -21,6 +33,8 @@ export {
   openSealed,
   verifySignature,
 } from './crypto';
+
+export type { BoardChange, Note, NoteAccess, NoteSummary, NoteText } from './board';
 
 /** The token from the app: "<bot id>:<secret key>:<login secret>". */
 export type BotToken = { botId: number; secretKey: string; loginSecret: string };
@@ -513,6 +527,125 @@ export class SqueekBot extends EventEmitter {
     await this.api.delete(`/chats/${chatId}/restrictions/${userId}`);
   }
 
+  // --------------------------------------------------------------- the board
+
+  /**
+   * The notes on a chat's board, without their texts. A bot is on a board
+   * once an admin lets it in there (the board's menu in the app); until then
+   * it sees only notes it was chosen to edit.
+   */
+  async notes(chatId: number): Promise<NoteSummary[]> {
+    const { notes } = await this.api.get<{ notes: WireNote[] }>(`/board/chat/${chatId}`);
+
+    return notes.map((note) => {
+      const { text: _text, ...summary } = this.openedNote(note);
+
+      return summary;
+    });
+  }
+
+  /** One note with its text, in markdown. */
+  async readNote(noteId: number): Promise<Note> {
+    return this.openedNote(await this.api.get<WireNote>(`/board/notes/${noteId}`));
+  }
+
+  /**
+   * Puts a note on the board. The bot and the admins may change it later;
+   * `access: 'all'` lets everyone in the chat do so.
+   */
+  async createNote(chatId: number, note: NoteText & { access?: NoteAccess }): Promise<Note> {
+    const created = await this.sendNote(chatId, note, null, (sealed) =>
+      this.api.post<WireNote>(`/board/chat/${chatId}`, sealed),
+    );
+
+    return note.access && note.access !== created.access
+      ? this.setNoteAccess(created.id, note.access)
+      : this.openedNote(created);
+  }
+
+  /**
+   * Changes a note: new fields, or a function that gets the note as it is
+   * now and returns them. Fails while a person has it open for editing.
+   *
+   *   await bot.editNote(id, (note) => ({ text: note.text + '\n- [ ] milk' }));
+   */
+  async editNote(
+    noteId: number,
+    change: Partial<NoteText> | ((note: Note) => Partial<NoteText> | Promise<Partial<NoteText>>),
+  ): Promise<Note> {
+    const lock = randomUUID();
+    const taken = await this.api.post<{ mine: boolean; holder: { name: string } | null }>(
+      `/board/notes/${noteId}/lock`,
+      { lock },
+    );
+
+    if (!taken.mine) throw new Error(`${taken.holder?.name || 'Someone'} is editing this note`);
+
+    try {
+      const current = await this.api.get<WireNote>(`/board/notes/${noteId}`);
+      const note = this.openedNote(current);
+
+      if (note.closed) throw new Error('The bot has no key to this note yet');
+
+      const changed = typeof change === 'function' ? await change(note) : change;
+      const saved = await this.sendNote(
+        note.chatId,
+        { title: changed.title ?? note.title, text: changed.text ?? note.text },
+        current.encryption === 'server' ? null : noteKeyOf(current, this.secretKey),
+        (sealed) =>
+          this.api.put<WireNote>(`/board/notes/${noteId}`, { ...sealed, version: current.version, lock }),
+      );
+
+      return this.openedNote(saved);
+    } catch (error) {
+      await this.api.delete(`/board/notes/${noteId}/lock?lock=${lock}`).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Takes a note off the board: one of the bot's own, or any if it is an admin. */
+  async deleteNote(noteId: number): Promise<void> {
+    await this.api.delete(`/board/notes/${noteId}`);
+  }
+
+  /** Who edits a note besides its author and the admins. `editorIds` go with 'chosen'. */
+  async setNoteAccess(noteId: number, access: NoteAccess, editorIds: number[] = []): Promise<Note> {
+    return this.openedNote(
+      await this.api.patch<WireNote>(`/board/notes/${noteId}/access`, { access, editorIds }),
+    );
+  }
+
+  private openedNote(note: WireNote): Note {
+    try {
+      return openNote(note, this.secretKey);
+    } catch {
+      // The key does not fit: asks for another, which a member's app seals.
+      void this.api.delete(`/board/notes/${note.id}/key`).catch(() => undefined);
+      return openNote({ ...note, sealedKey: null }, this.secretKey);
+    }
+  }
+
+  private async sendNote(
+    chatId: number,
+    note: NoteText,
+    previousKey: string | null,
+    send: (sealed: SealedNote) => Promise<WireNote>,
+  ): Promise<WireNote> {
+    const chat = await this.chatOf(chatId);
+    const attempt = async () =>
+      send(sealNote(note, isServerEncrypted(chat.type) ? null : await this.recipientsOf(chatId), previousKey));
+
+    try {
+      return await attempt();
+    } catch (error: any) {
+      if (!/not encrypted for participants/.test(String(error?.message))) throw error;
+
+      // Someone joined meanwhile.
+      this.recipients.delete(chatId);
+      return attempt();
+    }
+  }
+
   /** Forgets what it knows about chats and members; the next send asks again. */
   async reloadChats(): Promise<void> {
     const rows = await this.api.chats();
@@ -622,6 +755,15 @@ export class SqueekBot extends EventEmitter {
 
         if (data?.type === 'button_press') {
           this.emit('button', data as ButtonPress);
+          return;
+        }
+
+        if (data?.type === 'board_changed') {
+          this.emit('board', {
+            chatId: Number(data.chatId),
+            noteId: data.noteId ? Number(data.noteId) : null,
+            deleted: Boolean(data.deleted),
+          } satisfies BoardChange);
           return;
         }
 
